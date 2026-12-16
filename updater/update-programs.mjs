@@ -54,7 +54,7 @@ async function get(url, json = true) {
 }
 
 // Plockar ut info från en programsida
-export function parseProgramPage(html) {
+export function parseProgramPage(html, companies = []) {
   let text = htmlToText(html)
   const cut = text.search(/Liknande trainee/i) // allt efter detta handlar om andra program
   if (cut > 0) text = text.slice(0, cut)
@@ -67,8 +67,23 @@ export function parseProgramPage(html) {
   const start_text = after('Programstart')
   const certified = /Certifierat traineeprogram/i.test(text)
   let company = null
+  // Företagsnamnet: det företag från TraineeGuidens företagslista som nämns först på sidan
+  const low = text.toLowerCase()
+  let best = Infinity
+  const isLetter = (ch) => !!ch && /[\p{L}\p{N}]/u.test(ch)
+  const findWord = (name) => { // hela ord: "SJ" ska inte hittas i "själv"
+    const n = name.toLowerCase()
+    for (let i = low.indexOf(n); i >= 0; i = low.indexOf(n, i + 1)) {
+      if (!isLetter(low[i - 1]) && !isLetter(low[i + n.length])) return i
+    }
+    return -1
+  }
+  for (const c of companies) {
+    const i = findWord(c)
+    if (i >= 0 && (i < best || (i === best && c.length > company.length))) { best = i; company = c }
+  }
   const org = html.match(/"hiringOrganization"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"/)
-  if (org) company = decode(org[1])
+  if (!company && org) company = decode(org[1])
   if (!company) {
     const a = html.match(/href="[^"]*\/(?:foretag|trainee-company|company)\/[^"]+"[^>]*>\s*([^<]{2,60})</i)
     if (a) company = decode(a[1]).trim()
@@ -112,6 +127,17 @@ async function main() {
     await sleep(800)
   }
   if (!remote.length) throw new Error('Fick inga program från TraineeGuiden – avbryter utan att ändra något')
+
+  // Företagslistan (för att hitta företagsnamn på nya program)
+  const companies = []
+  for (let page = 1; page <= 5; page++) {
+    const res = await get(`${SITE}/wp-json/wp/v2/trainee-company?per_page=100&page=${page}&_fields=title`)
+    if (!res || !res.body.length) break
+    companies.push(...res.body.map((c) => decode(c.title?.rendered).trim()).filter((c) => c.length >= 2))
+    if (page >= (+res.headers.get('x-wp-totalpages') || 1)) break
+    await sleep(800)
+  }
+  console.log(`TraineeGuiden har ${companies.length} företag`)
   console.log(`TraineeGuiden har ${remote.length} program`)
 
   // 3. Läs sidorna som är nya, ändrade eller inte kollade på en vecka
@@ -127,7 +153,7 @@ async function main() {
     const page = await get(r.link, false)
     await sleep(700)
     if (!page) continue
-    const info = parseProgramPage(page.body)
+    const info = parseProgramPage(page.body, companies)
     const tags = r.class_list || []
     const guess = guessDeadline(info.deadline_text)
     const closed = /stängd/i.test(info.deadline_text || '') || (guess?.date && guess.date < today && !guess.estimated)
@@ -170,10 +196,13 @@ async function main() {
   // Nya och gamla rader har olika kolumner → skicka i två omgångar
   const fresh = upserts.filter((u) => !bySlug.has(u.slug))
   const known = upserts.filter((u) => bySlug.has(u.slug))
-  for (const batch of [fresh, known]) {
-    for (let i = 0; i < batch.length; i += 50) {
-      await supa('programs?on_conflict=slug', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(batch.slice(i, i + 50)) })
-    }
+  // Nya program läggs till i omgångar
+  for (let i = 0; i < fresh.length; i += 50) {
+    await supa('programs', { method: 'POST', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(fresh.slice(i, i + 50)) })
+  }
+  // Befintliga uppdateras ett i taget (bara datum, status m.m. – namn och företag rörs inte)
+  for (const { slug, ...patch } of known) {
+    await supa(`programs?slug=eq.${encodeURIComponent(slug)}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(patch) })
   }
   for (const p of gone) {
     await supa(`programs?id=eq.${p.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ closed: true, updated_at: now }) })
